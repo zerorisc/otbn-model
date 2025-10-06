@@ -304,10 +304,6 @@ Module BinaryExtendedGCD.
       (if t then f a else f b) = f (if t then a else b).
     Proof. destruct t; reflexivity. Qed.
 
-    Lemma if_mod_distr (t : bool) (a b n : Z) :
-      (if t then a mod n else b mod n) = (if t then a else b) mod n.
-    Proof. destruct t; reflexivity. Qed.
-
     Ltac simplify_words :=
       cbv [select odd add sub maybe_add maybe_rshift1
                   maybe_rshift1_carry word.wrap is_one];
@@ -367,24 +363,6 @@ Module BinaryExtendedGCD.
       rewrite (Z.gcd_comm n m).
       apply Z.gcd_sub_diag_r.
     Qed.
-
-    (** The following bounds on [B + D] come out of [nia], but [nia] takes a
-        long time to discover this in the context of the full proof. *)
-    Lemma AC_lt_BD_le (a n A B C D : Z) :
-      0 <= a < n ->
-      0 < A*a - B*n <= a ->
-      0 <= D*n - C*a <= n ->
-      A + C < n ->
-      B + D <= a.
-    Proof. nia. Qed.
-
-    Lemma AC_ge_BD_ge (a n A B C D : Z) :
-      0 <= a < n ->
-      0 < A*a - B*n <= a ->
-      0 <= D*n - C*a <= n ->
-      n <= A + C ->
-      a <= B + D.
-    Proof. nia. Qed.
 
     Lemma odd_step_invariant
           (s : state)
@@ -467,16 +445,6 @@ Module BinaryExtendedGCD.
       lia.
     Qed.
 
-    Lemma pos_even_le (z : Z) (Heven : Z.odd z = false) (Hpos : 0 < z) :
-      2 <= z.
-    Proof.
-      destruct (z =? 1) eqn:H1; repeat bool_to_prop_once.
-      { rewrite H1 in Heven.
-        cbn in Heven.
-        inversion Heven. }
-      { lia. }
-    Qed.
-
     Lemma gcd_div_rel_prime_l (a b c : Z)
           (Hc : 0 < c)
           (Hdiv : (c | a))
@@ -548,55 +516,6 @@ Module BinaryExtendedGCD.
         first [fail_if_mod x m; rewrite (Z.mul_mod_idemp_l x y m) in * |
                fail_if_mod y m; rewrite (Z.mul_mod_idemp_r x y m) in *]
       end.
-
-    Ltac brute_force_mod_2 :=
-      solve [
-          (* The easy cases are solved immediately. *)
-          auto |
-          (* Otherwise, brute force all possible even/odd assignments. Rewrite
-             all hypotheses, variables, and goals as equations mod 2. *)
-          repeat match goal with
-                 | H : @eq Z ?a ?b |- _ =>
-                   let H' := fresh in
-                   fail_if_mod a 2;
-                   fail_if_mod b 2;
-                   assert (H' : a mod 2 = b mod 2) by (rewrite H; reflexivity);
-                   clear H
-                 | _ : ?H |- _ => push_mod_down_in H 2
-                 | [ |- ?G ] => push_mod_down_in G 2
-                 end;
-          (* Apply any existing hypotheses. *)
-          repeat match goal with
-                 | z : Z |- _ =>
-                   match goal with
-                   | H : z mod 2 = _ |- _ =>
-                     rewrite H in *
-                   end
-                 end;
-          (* For each [Z], check both possible parities. *)
-          repeat match goal with
-                 (* Try to solve it right now. *)
-                 | H : false = true \/ false = true |- _ =>
-                   (* [lia] doesn't figure this one out. *)
-                   destruct H as [H' | H']; inversion H'
-                 | _ => progress cbn in *
-                 | _ => lia
-                 (* Pick a variable to branch on. *)
-                 | z : Z |- _ =>
-                   match z with
-                   | nbits => fail 1 | abits => fail 1
-                   | _ =>
-                     match goal with
-                     | H : z mod 2 = _ |- _ => fail 2
-                     | _ =>
-                       let Hz := fresh in
-                       destruct (Z.odd z) eqn:Hz;
-                       [ apply odd_mod_2 in Hz | apply even_mod_2 in Hz];
-                       try rewrite Hz in *
-                     end
-                   end
-                 end
-        ].
 
     Definition even_step1 u_even (u : wordn) :=
       let (u, tmp) := maybe_rshift1 u_even u in
@@ -806,7 +725,7 @@ Module BinaryExtendedGCD.
 
     Definition u_v_prod (s : state) : Z :=
       match s with
-      | (_, Word u, Word v) => u * v
+      | (_, u, v) => word.unsigned u * word.unsigned v
       end.
 
     Lemma odd_step_non_increasing (s : state) (H : invariant s) :
@@ -815,21 +734,22 @@ Module BinaryExtendedGCD.
       destruct_state s.
       unfold odd_step, u_v_prod, invariant in *.
       simplify_words.
-
+      pose proof word.unsigned_range u.
+      pose proof word.unsigned_range v.
       destruct_odd_u_v u v;
-        destruct (v <? u) eqn:Huv;
-        repeat bool_to_prop_once;
-        cbn;
+        destr (word.unsigned v <? word.unsigned u);
+        cbn [negb andb];
         repeat match goal with
-               | _ => rewrite Z.mod_small
-               | _ => nia
-               end.
+          | _ => rewrite word.unsigned_sub; cbv [word.wrap]
+          | _ => rewrite Z.mod_small
+          | _ => nia
+          end.
     Qed.
 
     Definition u_or_v_even (s : state) : Prop :=
       match s with
-      | (_, Word u, Word v) =>
-        Z.odd u = false \/ Z.odd v = false
+      | (_, u, v) =>
+        odd u = false \/ odd v = false
       end.
 
     Lemma odd_step_u_or_v_even (s : state) (H : invariant s) :
@@ -839,27 +759,25 @@ Module BinaryExtendedGCD.
       unfold odd_step, invariant, u_or_v_even in *.
       simplify_words.
 
+      pose proof word.unsigned_range u.
+      pose proof word.unsigned_range v.
+
       (* Throw away unnecessary bits. *)
-      destruct_head'_and.
+      repeat lazymatch goal with
+             | H : _ /\ _ |- _ => destruct H
+             end.
       clear dependent a; clear dependent n; clear dependent A;
         clear dependent B; clear dependent C; clear dependent D.
 
-      destruct_odd_u_v u v;
-        destruct (v <? u) eqn:Huv;
-        repeat bool_to_prop_once;
-        cbn;
-        try rewrite !even_mod_2 in *;
-        try rewrite !odd_mod_2 in *;
-        try rewrite <- !Zmod_div_mod by (try apply Z.pow_pos_nonneg;
-                                         try apply Zpow_facts.Zpower_divide;
-                                         lia);
-        (* Pick the subtraction, if there is one. Otherwise [auto] will figure
-           it out. *)
-        try match goal with
-        | [ |- (_ - _) mod 2 = 0 \/ _ ] => left
-        | [ |- _ \/ (_ - _) mod 2 = 0 ] => right
-        end;
-        brute_force_mod_2.
+      rewrite <-!(if_func_distr _ _ word.unsigned).
+      rewrite <-!(if_func_distr _ _ Z.odd).
+      rewrite !word.unsigned_sub.
+      destr (Z.odd (word.unsigned u)); destr (Z.odd (word.unsigned v));
+        destr (word.unsigned v <? word.unsigned u); cbn [negb andb]; auto.
+      all:cbv [word.wrap]; rewrite Z.mod_small by lia.
+      all:rewrite Z.odd_sub.
+      all:destr (Z.odd (word.unsigned u)); destr (Z.odd (word.unsigned v)).
+      all:cbn [xorb]; auto.
     Qed.
 
     Lemma even_step_shrinks
@@ -869,25 +787,19 @@ Module BinaryExtendedGCD.
       u_v_prod (even_step s) <= (u_v_prod s) / 2.
     Proof.
       destruct_state s.
-      unfold even_step, u_v_prod, invariant, u_or_v_even in *.
+      unfold even_step, u_v_prod, invariant, u_or_v_even, odd in *.
       simplify_words.
-
-      destruct_odd_u_v u v;
-      [ (* [u] and [v] cannot both be even by [Heven]. *)
-        destruct_head'_and;
-        destruct_head'_or;
-        match goal with
-        | H : false = true |- _ => inversion H
-        | H : true = false |- _ => inversion H
-        end | | ];
-      cbn;
-      repeat match goal with
-             | H : Z.odd _ = true |- _ => apply odd_mod_2 in H
-             | H : Z.odd _ = false |- _ => apply even_mod_2 in H
-             | _ => split
-             | _ => rewrite Z.mod_small
-             | _ => Z.div_mod_to_quot_rem; nia
+ 
+      repeat lazymatch goal with
+             | H : _ /\ _ |- _ => destruct H
+             | H : _ \/ _ |- _ => destruct H
              end.
+      all:destr (Z.odd (word.unsigned u)); try congruence.
+      all:destr (Z.odd (word.unsigned v)); try congruence.
+      all:cbn [negb andb].
+      all:rewrite unsigned_rshift1 by lia.
+      all:try (rewrite (Z.mul_comm (_ / _)); rewrite (Z.mul_comm (word.unsigned u))).
+      all:apply Z.div_mul_le; lia.
     Qed.
 
     Lemma step_shrinks (s : state) (H : invariant s) :
@@ -905,11 +817,11 @@ Module BinaryExtendedGCD.
     (** Help the main proof learn that [step] leaves [a] and [n] unchanged. *)
     Definition state_get_a (s : state) :=
       match s with
-      | (Word a, _, _, _, _, _, _, _) => a
+      | (a, _, _, _, _, _, _, _) => a
       end.
     Definition state_get_n (s : state) :=
       match s with
-      | (_, Word n, _, _, _, _, _, _) => n
+      | (_, n, _, _, _, _, _, _) => n
       end.
 
     Lemma step_preserve_a_n (s : state) :
@@ -949,44 +861,47 @@ Module BinaryExtendedGCD.
             (Ha : 0 < a < 2^abits)
             (Hn : 0 < n < 2^nbits)
             (Hreduced : a < n) :
-      match mod_inverse_consttime (to_word a) (to_word n) with
-      | Some (Word ainv) =>
-        0 <= ainv < n /\
-        (ainv * a) mod n = 1
+      match mod_inverse_consttime (word.of_Z a) (word.of_Z n) with
+      | Some ainv =>
+        0 <= word.unsigned ainv < n /\
+        (word.unsigned ainv * a) mod n = 1
       | None => Z.gcd a n <> 1
       end.
     Proof.
       (* Tidy up the loop. *)
       unfold mod_inverse_consttime.
-      simplify_words.
+      simplify_words. rewrite !word.unsigned_of_Z.
+      cbv [word.wrap].
       rewrite !Z.mod_small by
-          (repeat first [split | apply Z.pow_gt_1 | lia]).
+        (repeat first [split | apply Z.pow_gt_1 | lia]).
 
       (* Discard the both even case. *)
-      destruct (negb (Z.odd a) && negb (Z.odd n)) eqn:both_even;
+      destruct (negb (Z.odd a) && negb (Z.odd n)) eqn:both_even;        
         repeat bool_to_prop_once;
-        [ destruct_head'_and; apply gcd_even_even; trivial | ].
+        [ apply gcd_even_even; tauto | ].
 
       lazymatch goal with |- context [while ?t ?b ?l ?i] => pattern (while t b l i) end.
       remember ((fun '(_,i) => Z.to_nat (abits + nbits - i)) : state * Z -> nat) as measure.
       lazymatch goal with |- ?P (while ?t ?b ?l ?s) =>
                           replace l with (measure s)
       end.
+      {
       eapply (while.by_invariant
                 (fun '(s, i) =>
                    invariant s /\
                    u_v_prod s <= a * n / 2^i /\
                    0 <= i /\
-                   state_get_a s = a /\
-                   state_get_n s = n)); subst measure.
+                   state_get_a s = word.of_Z a /\
+                   state_get_n s = word.of_Z n)); subst measure.
       { (* Invariant holds in the beginning. *)
         unfold invariant, u_v_prod.
+        rewrite !word.unsigned_of_Z_0, !word.unsigned_of_Z_1, !word.unsigned_of_Z.
+        cbv [word.wrap]. rewrite !Z.mod_small by lia.
         repeat split; try rewrite Z.div_1_r; try solve [trivial | lia]. }
       { intros [s i].
         intros [Hinv [Hprod [Hi [Hpreserve_a Hpreserve_n]]]].
         destruct (i <? abits + nbits) eqn:Hbranch; repeat bool_to_prop_once.
-        { (* If the loop continued, the invariant is preserved. *)
-          destruct_head'_and.
+        { (* If the loop continued, the invariant is preserved. *)          
           repeat split.
           - apply step_invariant; trivial.
           - rewrite step_shrinks by trivial.
@@ -999,16 +914,16 @@ Module BinaryExtendedGCD.
           - rewrite <- Hpreserve_n; apply step_preserve_a_n.
           - lia. }
         { (* If the loop exited, the invariant implies the postcondition. *)
-          destruct s as [[[[[[[[a'] [n']] [A]] [B]] [C]] [D]] [u]] [v]].
+          destruct s as [[[[[[[a' n'] A] B] C] D] u] v].
           unfold invariant, state_get_a, state_get_n, u_v_prod in *.
           rewrite Hpreserve_a in *; rewrite Hpreserve_n in *.
           clear dependent a'; clear dependent n'.
 
-          destruct_head'_and.
+          repeat lazymatch goal with H : _ /\ _ |- _ => destruct H end.
           clear dependent C; clear dependent D.
 
           (* First, show [u = Z.gcd a n], by way of [v = 0]. *)
-          assert (Hzero : u * v = 0).
+          assert (Hzero : word.unsigned u * word.unsigned v = 0).
           {
             assert (a * n / 2^i = 0).
             { apply (Z.pow_le_mono_r 2) in Hbranch; try lia.
@@ -1019,18 +934,20 @@ Module BinaryExtendedGCD.
           destruct Hzero as [Hu | Hv]; try lia.
           rewrite Hv in *; clear dependent v.
           rewrite Z.gcd_0_r_nonneg in * by lia.
+          rewrite !word.unsigned_of_Z in *.
+          cbv [word.wrap] in *; rewrite !Z.mod_small in * by lia.
           match goal with
-          | H : u = Z.gcd a n |- _ => rewrite H in *; clear dependent u
+          | H : word.unsigned u = Z.gcd a n |- _ => rewrite H in *; clear dependent u
           end.
 
           destruct (Z.gcd a n =? 1) eqn:Hgcd; repeat bool_to_prop_once.
           { (* There is a mod inverse *)
             rewrite Hgcd in *.
             split; try lia.
-            rewrite <- (Z.mod_add (A*a) (-B) n) by lia.
+            rewrite <- (Z.mod_add (word.unsigned A*a) (-word.unsigned B) n) by lia.
             rewrite <- (Z.mod_1_l n) by lia.
             f_equal; nia. }
-          { (* No mod inverse *) trivial. } } }
+          { (* No mod inverse *) trivial. } } } }
       { (* fuel <= measure *)
         subst; lia. }
     Qed.
