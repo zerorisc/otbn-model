@@ -13,22 +13,31 @@ Require Import coqutil.Word.Properties.
 Require Import coqutil.Z.PushPullMod.
 Require Import Otbn.Semantics.Clobbers.
 Require Import Otbn.ISA.ISA.
+Require Import Otbn.Lib.Bignum.
+Require Import Otbn.Lib.BignumProperties.
 Require Import Otbn.Linker.Linker.
 Require Import Otbn.Util.Map.
 Require Import Otbn.Util.Loops.
+Require Import Otbn.Semantics.Clobbers.
 Require Import Otbn.Semantics.Semantics.
 Require Import Otbn.Semantics.Properties.
 Require Import Otbn.Semantics.Tactics.StraightlineStep.
+Require Import Otbn.Util.Tactics.Mapsimpl.
+Require Import Otbn.Util.Tactics.SubstLets.
+Require Import Otbn.Util.Tactics.Zsimplify.
 Import ListNotations.
 Import ISA.Coercions.
 Local Open Scope Z_scope.
 
-(*** Conditional subtraction of two multi-limb bignums. ***)
+(* TODO: move GCD proof to another file *)
 
 From Coq Require Import Bool.
 From Coq Require Import Lia.
 From Coq Require Import ZArith.
 From Coq Require Import Znumtheory.
+
+(* re-import to refresh order *)
+Require Import coqutil.Semantics.OmniSmallstepCombinators.
 
 Local Open Scope Z_scope.
 
@@ -959,37 +968,529 @@ End BinaryExtendedGCD.
 Section Defs.
   Import ISA.Notations.
 
-  Definition condsub_fn : otbn_function :=
-    ("condsub"%string,
-      map.empty,
-      [[
-          loop     x30, 5
-          ; (* w20 <= A[i] *)
-          bn.lid   x20, 0(x3++)
-          ; (* w21 <= C[i] *)
-          bn.lid   x21, 0(x4++)
-          ; (* w23, FG0.C <= A[i] + C[i] + FG0.C *)
-          bn.addc  w23, w20, w21
-          ; (* w20 <= m[i] *)
-          bn.lid   x20, 0(x2++)
-          ; (* FG1.C <= w23 <? m[i] + FG1.C *)
-          bn.cmpb  w23, w20, FG1
-          ; 
+  Definition modinv_labels_and_insns : list (string * insn (label:=string)) :=
+      ([
+            (* Zero the intermediate buffers.
+             dmem[dptr_A..dptr_A+(plen*32)] <= 0
+             dmem[dptr_B..dptr_B+(plen*32)] <= 0
+             dmem[dptr_C..dptr_C+(plen*32)] <= 0
+             dmem[dptr_D..dptr_D+(plen*32)] <= 0 *)
+            "" -: li       x2, 31
+          ; "" -: addi     x3, x13, 0
+          ; "" -: addi     x4, x14, 0
+          ; "" -: addi     x5, x15, 0
+          ; "" -: addi     x6, x16, 0
+          ; "" -: loop     x30
+          ; "" -: bn.sid   x2, 0(x3++)
+          ; "" -: bn.sid   x2, 0(x4++)
+          ; "" -: bn.sid   x2, 0(x5++)
+          ; "" -: loopend (bn.sid   x2, 0(x6++))
 
-    /* Capture FG1.C as a mask that is all 1s if we should subtract the modulus.
-         w26 <= FG1.C ? 0 : 2^256 - 1 */
-    /* Capture ~FG0.C & FG1.C as a mask that is all 1s if we should subtract
-       the modulus.
-         w26 <= (~FG0.C & FG1.C) ? 0 : 2^256 - 1 */
-    bn.subb  w23, w31, w31, FG0
-    bn.subb  w26, w31, w31, FG1
-    bn.not   w26, w26
-    bn.or    w26, w23, w26
-      [[ lw   x2, 0(x12)
-         ; lw   x3, 0(x13)
-         ; add  x5, x2, x3
-         ; sw   x5, 0(x12)
-         ; ret ]]%otbn).
+          (* Set the lowest limb of A to 1.
+             dmem[dptr_A] <= 1 *)
+          ; "" -: bn.addi  w20, w31, 1, FG0
+          ; "" -: bn.sid   x20, 0(x13)
+          (* Set the lowest limb of D to 1.
+             dmem[dptr_D] <= 1 *)
+          ; "" -: bn.addi  w20, w31, 1, FG0
+          ; "" -: bn.sid   x20, 0(x16)
+          (* Copy the argument to the buffer for u.
+             dmem[dptr_u..dptr_u+(plen*32)] <= a *)
+          ; "" -: addi     x3, x11, 0
+          ; "" -: addi     x4, x17, 0
+          ; "" -: loop     x30
+          ; "" -: bn.lid   x20, 0(x3++)
+          ; "" -: loopend (bn.sid   x20, 0(x4++))
+          (* Copy the modulus to the buffer for v.
+             dmem[dptr_v..dptr_v+(plen*32)] <= m *)
+          ; "" -: addi     x3, x12, 0
+          ; "" -: addi     x4, x18, 0
+          ; "" -: loop     x30
+          ; "" -: bn.lid   x20, 0(x3++)
+          ; "" -: loopend (bn.sid   x20, 0(x4++))
+          (* Calculate number of loop iterations = bitlen(m) + bitlen(a).
+             x31 <= (x30 << 8) + (x30 << 8) = (x30 << 9) = 512*n *)
+          ; "" -: slli     x31, x30, 9
+          (* Main loop. *)
+          ; "" -: loop     x31
+          (* Load the least significant limb of u.
+             w20 <= dmem[dptr_u] = u[255:0] *)
+          ; "" -: bn.lid   x20, 0(x17)
+          (* Load the least significant limb of v.
+             w21 <= dmem[dptr_v] = v[255:0] *)
+          ; "" -: bn.lid   x21, 0(x18)
+
+          (* Construct a flag that is 1 if both u and v are odd.
+             FG1.L <= (w20 & w21)[0] = u[0] && v[0] *)
+          ; "" -: bn.and   w22, w21, w20, FG1
+
+          (* Compare u and v.
+             FG0.C <= v < u *)
+          ; "" -: addi       x2, x17, 0
+          ; "" -: addi       x3, x18, 0
+          ; "" -: loop       x30
+          (* w20 <= u[i] *)
+          ; "" -: bn.lid   x20, 0(x2++)
+          (* w21 <= v[i] *)
+          ; "" -: bn.lid   x21, 0(x3++)
+          (* FG0.C <= v[i] <? u[i] + FG0.C *)
+          ; "" -: loopend (bn.cmpb  w21, w20, FG0)
+
+          (* Capture FG0.C in a mask.
+             w23 <= FG0.C ? 2^256 - 1 : 0 *)
+          ; "" -: bn.subb  w23, w31, w31, FG0
+
+         (* Select a mask that is all 1s if we should subtract v from u.
+            w24 <= FG1.L ? w23 : w31 = (u[0] && v[0] && v < u) ? 2^256 - 1 : 0 *)
+          ; "" -: bn.sel   w24, w23, w31, FG1.L
+
+         (* Select a mask that is all 1s if we should subtract u from v.
+            w25 <= FG1.L ? !w23 : w31 = (u[0] && v[0] && u <= v) ? 2^256 - 1 : 0 *)
+          ; "" -: bn.not   w23, w23, FG0
+          ; "" -: bn.sel   w25, w23, w31, FG1.L
+
+          (* Clear flags for group 0. *)
+          ; "" -: bn.sub   w31, w31, w31, FG0
+
+          (* Conditionally subtract v from u.
+             dmem[dptr_u..dptr_u+(plen*32)] <= dmem[dptr_u] - (dmem[dptr_v] & w24) *)
+          ; "" -: addi     x2, x17, 0
+          ; "" -: addi     x3, x18, 0
+          ; "" -: loop     x30
+          (* w20 <= u[i] *)
+          ; "" -: bn.lid   x20, 0(x2)
+          (* w21 <= v[i] *)
+          ; "" -: bn.lid   x21, 0(x3++)
+          (* w21 <= v[i] & w24 *)
+          ; "" -: bn.and   w21, w21, w24, FG0
+          (* w20, FG0.C <= u[i] - (v[i] & w24) - FG0.C *)
+          ; "" -: bn.subb  w20, w20, w21, FG0
+          (* u[i] <= w20 *)
+          ; "" -: loopend (bn.sid   x20, 0(x2++))
+
+          (* Conditionally subtract u from v.
+             dmem[dptr_v..dptr_v+(plen*32)] <= dmem[dptr_v] - (dmem[dptr_u] & w25) *)
+          ; "" -: addi     x2, x17, 0
+          ; "" -: addi     x3, x18, 0
+          ; "" -: loop     x30
+          (* w20 <= u[i] *)
+          ; "" -: bn.lid   x20, 0(x2++)
+          (* w21 <= v[i] *)
+          ; "" -: bn.lid   x21, 0(x3)
+          (* w20 <= u[i] & w25 *)
+          ; "" -: bn.and   w20, w20, w25, FG0
+          (* w21, FG0.C <= v[i] - (u[i] & w25) - FG0.C *)
+          ; "" -: bn.subb  w21, w21, w20, FG0
+          (* u[i] <= w21 *)
+          ; "" -: bn.sid   x21, 0(x3++)
+
+          (* Clear flags for both groups. *)
+          ; "" -: bn.sub   w31, w31, w31, FG0
+          ; "" -: bn.sub   w31, w31, w31, FG1
+
+          (* Compare (A + C) to m.
+             FG1.C <= A + C < m *)
+          ; "" -: addi     x2, x12, 0
+          ; "" -: addi     x3, x13, 0
+          ; "" -: addi     x4, x15, 0
+          ; "" -: loop     x30
+          (* w20 <= A[i] *)
+          ; "" -: bn.lid   x20, 0(x3++)
+          (* w21 <= C[i] *)
+          ; "" -: bn.lid   x21, 0(x4++)
+          (* w23, FG0.C <= A[i] + C[i] + FG0.C *)
+          ; "" -: bn.addc  w23, w20, w21, FG0
+          (* w20 <= m[i] *)
+          ; "" -: bn.lid   x20, 0(x2++)
+          (* FG1.C <= w23 <? m[i] + FG1.C *)
+          ; "" -: loopend (bn.cmpb  w23, w20, FG1)
+
+          (* Capture ~FG0.C & FG1.C as a mask that is all 1s if we should subtract
+             the modulus.
+             w26 <= (~FG0.C & FG1.C) ? 0 : 2^256 - 1 *)
+          ; "" -: bn.subb  w23, w31, w31, FG0
+          ; "" -: bn.subb  w26, w31, w31, FG1
+          ; "" -: bn.not   w26, w26, FG0
+          ; "" -: bn.or    w26, w23, w26, FG0
+
+          (* Clear flags for both groups. *)
+          ; "" -: bn.sub   w31, w31, w31, FG0
+          ; "" -: bn.sub   w31, w31, w31, FG1
+
+          (* Update A if we updated u in the previous steps (w24 == 2^256-1). We
+             additionally subtract the modulus if *both* w24,w26 == 2^256-1.
+             dmem[dptr_A..dptr_A+(plen*32)] <= (w24 == 2^256-1) ? (A + C) mod m : A *)
+          ; "" -: addi     x2, x12, 0
+          ; "" -: addi     x3, x13, 0
+          ; "" -: addi     x4, x15, 0
+          ; "" -: loop     x30
+          (* w20 <= A[i] *)
+          ; "" -: bn.lid   x20, 0(x3)
+          (* w21 <= C[i] *)
+          ; "" -: bn.lid   x21, 0(x4++)
+          (* w21 <= C[i] & w24 *)
+          ; "" -: bn.and   w21, w21, w24, FG0
+          (* w20, FG0.C <= w20 + w21 + FG0.C *)
+          ; "" -: bn.addc  w20, w20, w21, FG0
+          (* w21 <= m[i] *)
+          ; "" -: bn.lid   x21, 0(x2++)
+          (* w21 <= m[i] & w24 *)
+          ; "" -: bn.and   w21, w21, w24, FG0
+          (* w21 <= m[i] & w24 & w26 *)
+          ; "" -: bn.and   w21, w21, w26, FG0
+          (* w20, FG1.C <= w20 - w21 - FG1.C  *)
+          ; "" -: bn.subb  w20, w20, w21, FG1
+          (* A[i] <= w20 *)
+          ; "" -: loopend (bn.sid   x20, 0(x3++))
+
+          (* Update C if we updated v in the previous steps (w25 == 2^256-1). We
+             additionally subtract the modulus if *both* w25,w26 == 2^256-1.
+             dmem[dptr_C..dptr_C+(plen*32)] <= (w25 == 2^256-1) ? (A + C) mod m : C *)
+          ; "" -: addi     x2, x12, 0
+          ; "" -: addi     x3, x13, 0
+          ; "" -: addi     x4, x15, 0
+          ; "" -: loop     x30
+          (* w20 <= C[i] *)
+          ; "" -: bn.lid   x20, 0(x4)
+          (* w21 <= A[i] *)
+          ; "" -: bn.lid   x21, 0(x3++)
+          (* w21 <= A[i] & w25 *)
+          ; "" -: bn.and   w21, w21, w25, FG0
+          (* w20, FG0.C <= w20 + w21 + FG0.C *)
+          ; "" -: bn.addc  w20, w20, w21, FG0
+          (* w21 <= m[i] *)
+          ; "" -: bn.lid   x21, 0(x2++)
+          (* w21 <= m[i] & w25 *)
+          ; "" -: bn.and   w21, w21, w25, FG0
+          (* w21 <= m[i] & w25 & w26 *)
+          ; "" -: bn.and   w21, w21, w26, FG0
+          (* w20, FG1.C <= w20 - w21 - FG1.C  *)
+          ; "" -: bn.subb  w20, w20, w21, FG1
+          (* C[i] <= w20 *)
+          ; "" -: loopend (bn.sid   x20, 0(x4++))
+          (* Clear flags for both groups. *)
+          ; "" -: bn.sub   w31, w31, w31, FG0
+          ; "" -: bn.sub   w31, w31, w31, FG1
+
+          (* Compare (B + D) to a.
+             FG1.C <= B + D < a *)
+          ; "" -: addi     x2, x11, 0
+          ; "" -: addi     x3, x14, 0
+          ; "" -: addi     x4, x16, 0
+          ; "" -: loop     x30
+          (* w20 <= B[i] *)
+          ; "" -: bn.lid   x20, 0(x3++)
+          (* w21 <= D[i] *)
+          ; "" -: bn.lid   x21, 0(x4++)
+          (* w23, FG0.C <= B[i] + D[i] + FG0.C *)
+          ; "" -: bn.addc  w23, w20, w21, FG0
+          (* w20 <= a[i] *)
+          ; "" -: bn.lid   x20, 0(x2++)
+          (* FG1.C <= w23 <? m[i] + FG1.C *)
+          ; "" -: loopend (bn.cmpb  w23, w20, FG1)
+
+          (* Capture ~FG0.C & FG1.C as a mask that is all 1s if we should subtract
+             the modulus.
+               w26 <= (~FG0.C & FG1.C) ? 0 : 2^256 - 1 *)
+          ; "" -: bn.subb  w23, w31, w31, FG0
+          ; "" -: bn.subb  w26, w31, w31, FG1
+          ; "" -: bn.not   w26, w26, FG0
+          ; "" -: bn.or    w26, w23, w26, FG0
+          
+          (* Clear flags for both groups. *)
+          ; "" -: bn.sub   w31, w31, w31, FG0
+          ; "" -: bn.sub   w31, w31, w31, FG1
+           
+          (* Update B if we updated u in the previous steps (w24 == 2^256-1). We
+             additionally subtract the modulus if *both* w24,w26 == 2^256-1.
+               dmem[dptr_B..dptr_B+(plen*32)] <= (w24 == 2^256-1) ? (B + D) mod a : A *)
+          ; "" -: addi     x2, x11, 0
+          ; "" -: addi     x3, x14, 0
+          ; "" -: addi     x4, x16, 0
+          ; "" -: loop     x30
+          (* w20 <= B[i] *)
+          ; "" -: bn.lid   x20, 0(x3)
+          (* w21 <= D[i] *)
+          ; "" -: bn.lid   x21, 0(x4++)
+          (* w21 <= D[i] & w24 *)
+          ; "" -: bn.and   w21, w21, w24, FG0
+          (* w20, FG0.C <= w20 + w21 + FG0.C *)
+          ; "" -: bn.addc  w20, w20, w21, FG0
+          (* w21 <= a[i] *)
+          ; "" -: bn.lid   x21, 0(x2++)
+          (* w21 <= a[i] & w24 *)
+          ; "" -: bn.and   w21, w21, w24, FG0
+          (* w21 <= a[i] & w24 & w26 *)
+          ; "" -: bn.and   w21, w21, w26, FG0
+          (* w20, FG1.C <= w20 - w21 - FG1.C  *)
+          ; "" -: bn.subb  w20, w20, w21, FG1
+          (* B[i] <= w20 *)
+          ; "" -: loopend (bn.sid   x20, 0(x3++))
+          
+          (* Update D if we updated v in the previous steps (w25 == 2^256-1). We
+             additionally subtract the modulus if *both* w25,w26 == 2^256-1.
+               dmem[dptr_D..dptr_D+(plen*32)] <= (w25 == 2^256-1) ? (A + C) mod m : C *)
+          ; "" -: addi     x2, x11, 0
+          ; "" -: addi     x3, x14, 0
+          ; "" -: addi     x4, x16, 0
+          ; "" -: loop     x30
+          (* w20 <= D[i] *)
+          ; "" -: bn.lid   x20, 0(x4)
+          (* w21 <= B[i] *)
+          ; "" -: bn.lid   x21, 0(x3++)
+          (* w21 <= B[i] & w25 *)
+          ; "" -: bn.and   w21, w21, w25, FG0
+          (* w20, FG0.C <= w20 + w21 + FG0.C *)
+          ; "" -: bn.addc  w20, w20, w21, FG0
+          (* w21 <= a[i] *)
+          ; "" -: bn.lid   x21, 0(x2++)
+          (* w21 <= a[i] & w25 *)
+          ; "" -: bn.and   w21, w21, w25, FG0
+          (* w21 <= a[i] & w25 & w26 *)
+          ; "" -: bn.and   w21, w21, w26, FG0
+          (* w20, FG1.C <= w20 - w21 - FG1.C  *)
+          ; "" -: bn.subb  w20, w20, w21, FG1
+          (* C[i] <= w20 *)
+          ; "" -: loopend (bn.sid   x20, 0(x4++))
+          
+          (* Get a flag that is set if u is odd.
+               FG1.L <= u[0] *)
+          ; "" -: bn.lid   x20, 0(x17)
+          ; "" -: bn.or    w20, w20, w31, FG1
+          
+          (* Shift u to the right 1 if FG1.L is unset.
+               dmem[dptr_u..dptr_u+(plen*32)] <= FG1.L ? u : u >> 1 *)
+          ; "" -: addi     x3, x17, 0
+          ; "" -: bn.mov   w23, w31
+          ; "" -: jal      x1, "bignum_rshift1_if_not_fg1L"%string
+          
+          (* Create an all-ones mask.
+               w23 <= 2^256 - 1 *)
+          ; "" -: bn.not   w24, w31, FG0
+          
+          (* Get a flag that is set if A or B is odd.
+               FG0.L <= A[0] | B[0] *)
+          ; "" -: bn.lid   x20, 0(x13)
+          ; "" -: bn.lid   x21, 0(x14)
+          ; "" -: bn.or    w20, w20, w21, FG0
+          
+          (* Select a mask for adding moduli to A and B (should do this if u is even
+             and at least one of A and B is odd).
+               w23 <= (!FG1.L && FG0.L) ? 2^256 - 1 : 0 *)
+          ; "" -: bn.sel   w24, w31, w24, FG1.L
+          ; "" -: bn.sel   w24, w24, w31, FG0.L
+          
+          (* Clear flags for group 0. *)
+          ; "" -: bn.sub   w31, w31, w31, FG0
+          
+          (* Conditionally add m to A.
+               dmem[dptr_A..dptr_A+(plen*32)] <= (!u[0] && (A[0] | B[0])) ? A + m : A *)
+          ; "" -: addi     x2, x12, 0
+          ; "" -: addi     x3, x13, 0
+          ; "" -: loop     x30
+          (* w20 <= A[i] *)
+          ; "" -: bn.lid   x20, 0(x3)
+          (* w21 <= m[i] *)
+          ; "" -: bn.lid   x21, 0(x2++)
+          (* w21 <= m[i] & w24 *)
+          ; "" -: bn.and   w21, w21, w24, FG0
+          (* w20, FG0.C <= A[i] + (m[i] & w23) + FG0.C *)
+          ; "" -: bn.addc  w20, w20, w21, FG0
+          (* A[i] <= w20 *)
+          ; "" -: loopend (bn.sid   x20, 0(x3++))
+          
+          (* Capture the final carry bit in a register to use as the MSB for the
+             shift. *)
+          ; "" -: bn.addc  w23, w31, w31, FG0
+          
+          (* Shift A to the right 1 if FG1.L is unset.
+               dmem[dptr_A..dptr_A+(plen*32)] <= FG1.L ? A : A >> 1 *)
+          ; "" -: addi     x3, x13, 0
+          ; "" -: jal      x1, "bignum_rshift1_if_not_fg1L"%string
+          
+          (* Clear flags for group 0. *)
+          ; "" -: bn.sub   w31, w31, w31, FG0
+          
+          (* Conditionally add a to B.
+               dmem[dptr_B..dptr_B+(plen*32)] <= (!u[0] && (A[0] | B[0])) ? B + a : B *)
+          ; "" -: addi     x2, x11, 0
+          ; "" -: addi     x3, x14, 0
+          ; "" -: loop     x30
+          (* w20 <= B[i] *)
+          ; "" -: bn.lid   x20, 0(x3)
+          (* w21 <= a[i] *)
+          ; "" -: bn.lid   x21, 0(x2++)
+          (* w21 <= a[i] & w24 *)
+          ; "" -: bn.and   w21, w21, w24, FG0
+          (* w20, FG0.C <= B[i] + (a[i] & w23) + FG0.C *)
+          ; "" -: bn.addc  w20, w20, w21, FG0
+          (* B[i] <= w20 *)
+          ; "" -: loopend (bn.sid   x20, 0(x3++))
+          
+          (* Capture the final carry bit in a register to use as the MSB for the
+             shift. *)
+          ; "" -: bn.addc  w23, w31, w31, FG0
+          
+          (* Shift B to the right 1 if FG1.L is unset.
+               dmem[dptr_B..dptr_B+(plen*32)] <= FG1.L ? B : B >> 1 *)
+          ; "" -: addi     x3, x14, 0
+          ; "" -: jal      x1, "bignum_rshift1_if_not_fg1L"%string
+          
+          (* Get a flag that is set if v is odd.
+               FG1.L <= v[0] *)
+          ; "" -: bn.lid   x20, 0(x18)
+          ; "" -: bn.or    w20, w20, w31, FG1
+          
+          (* Shift v to the right 1 if FG1.L is unset.
+               dmem[dptr_v..dptr_v+(plen*32)] <= FG1.L ? v : v >> 1 *)
+          ; "" -: addi     x3, x18, 0
+          ; "" -: bn.mov   w23, w31
+          ; "" -: jal      x1, "bignum_rshift1_if_not_fg1L"%string
+          
+          (* Create an all-ones mask.
+               w23 <= 2^256 - 1 *)
+          ; "" -: bn.not   w24, w31, FG0
+          
+          (* Get a flag that is set if C or D is odd.
+               FG0.L <= C[0] | D[0] *)
+          ; "" -: bn.lid   x20, 0(x15)
+          ; "" -: bn.lid   x21, 0(x16)
+          ; "" -: bn.or    w20, w20, w21, FG0
+          
+          (* Select a mask for adding moduli to C and D (should do this if v is even
+             and at least one of C and D is odd).
+               w23 <= (!FG1.L && FG0.L) ? 2^256 - 1 : 0 *)
+          ; "" -: bn.sel   w24, w31, w24, FG1.L
+          ; "" -: bn.sel   w24, w24, w31, FG0.L
+          
+          (* Clear flags for group 0. *)
+          ; "" -: bn.sub   w31, w31, w31, FG0
+          
+          (* Conditionally add m to C.
+               dmem[dptr_C..dptr_C+(plen*32)] <= (!v[0] && (C[0] | D[0])) ? C + m : C *)
+          ; "" -: addi     x2, x12, 0
+          ; "" -: addi     x3, x15, 0
+          ; "" -: loop     x30
+          (* w20 <= C[i] *)
+          ; "" -: bn.lid   x20, 0(x3)
+          (* w21 <= m[i] *)
+          ; "" -: bn.lid   x21, 0(x2++)
+          (* w21 <= m[i] & w24 *)
+          ; "" -: bn.and   w21, w21, w24, FG0
+          (* w20, FG0.C <= C[i] + (m[i] & w23) + FG0.C *)
+          ; "" -: bn.addc  w20, w20, w21, FG0
+          (* C[i] <= w20 *)
+          ; "" -: loopend (bn.sid   x20, 0(x3++))
+          
+          (* Capture the final carry bit in a register to use as the MSB for the
+             shift. *)
+          ; "" -: bn.addc  w23, w31, w31, FG0
+          
+          (* Shift C to the right 1 if FG1.L is unset.
+               dmem[dptr_C..dptr_C+(plen*32)] <= FG1.L ? C : C >> 1 *)
+          ; "" -: addi     x3, x15, 0
+          ; "" -: jal      x1, "bignum_rshift1_if_not_fg1L"%string
+          
+          (* Clear flags for group 0. *)
+          ; "" -: bn.sub   w31, w31, w31, FG0
+          
+          (* Conditionally add a to D.
+               dmem[dptr_A..dptr_A+(plen*32)] <= (!u[0] && (A[0] | B[0])) ? A + m : A *)
+          ; "" -: addi     x2, x11, 0
+          ; "" -: addi     x3, x16, 0
+          ; "" -: loop     x30
+          (* w20 <= A[i] *)
+          ; "" -: bn.lid   x20, 0(x3)
+          (* w21 <= m[i] *)
+          ; "" -: bn.lid   x21, 0(x2++)
+          (* w21 <= m[i] & w24 *)
+          ; "" -: bn.and   w21, w21, w24, FG0
+          (* w20, FG0.C <= A[i] + (m[i] & w23) + FG0.C *)
+          ; "" -: bn.addc  w20, w20, w21, FG0
+          (* A[i] <= w20 *)
+          ; "" -: loopend (bn.sid   x20, 0(x3++))
+          
+          (* Capture the final carry bit in a register to use as the MSB for the
+             shift. *)
+          ; "" -: bn.addc  w23, w31, w31, FG0
+          
+          (* Shift D to the right 1 if FG1.L is unset.
+               dmem[dptr_A..dptr_A+(plen*32)] <= FG1.L ? A : A >> 1 *)
+          ; "" -: addi     x3, x16, 0
+          ; "" -: jal      x1, "bignum_rshift1_if_not_fg1L"%string
+          
+          (* End of loop; "" -: no-op so we don't end on a jump. *)
+          ; "" -: nop
+
+          (* FG0.Z <= u[0] == 1 *)
+          ; "" -: bn.addi  w23, w31, 1, FG0
+          ; "" -: bn.lid   x20, 0(x17++)
+          ; "" -: bn.cmp   w20, w23, FG0
+       
+          (* Get the FG0.Z flag into a register.
+               x2 <= CSRs[FG0] & 8 = FG0.Z << 3 *)
+          ; "" -: csrrs    x2, CSR_FG0, x0
+          ; "" -: andi     x2, x2, 8
+       
+          (* If the flag is unset (x2 == 0) then we already know u != 1; "" -: in this
+             case GCD(a, m) != 1 and the modular inverse cannot be computed. This
+             should never happen under normal operation, so panic and abort the program
+             immediately. *)
+          ; "" -: bne      x2, x0, "_modinv_u_low_ok"
+          ; "" -: unimp
+       
+          (* x31 <= plen - 1
+             FG0.Z <= (u[1] | ... | u[plen - 1] == 0) *)
+          ; "_modinv_u_low_ok" -: bn.mov   w23, w31
+          ; "" -: addi     x2, x0, 1
+          ; "" -: sub      x31, x30, x2
+          ; "" -: loop     x31
+          ; "" -: bn.lid   x20, 0(x17++)
+          ; "" -: loopend (bn.or    w23, w20, w23, FG0)
+       
+          (* Get the FG0.Z flag into a register.
+               x2 <= CSRs[FG0] & 8 = FG0.Z << 3 *)
+          ; "" -: csrrs    x2, CSR_FG0, x0
+          ; "" -: andi     x2, x2, 8
+       
+          (* If the flag is unset (x2 == 0) then we know u != 1; in this case GCD(a,
+             m) != 1 and the modular inverse cannot be computed. This should never
+             happen under normal operation, so panic and abort the program immediately. *)
+          ; "" -: bne      x2, x0, "_modinv_u_ok"
+          ; "" -: unimp
+       
+          (* Done; the modular inverse is stored in A. *)
+          ; "_modinv_u_ok" -: ret
+        ]%otbn%string).
+  
+  (* Full modinv function. *)
+  Definition modinv_fn : otbn_function :=
+    ltac:(make_function "modinv"%string modinv_labels_and_insns).
+
+  (* Uncomment to print the string version of all the instructions for comparison *)
+  (*
+  Require ISA.ToString.
+  Require ISA.Labels.
+  Local Open Scope string_scope.
+  Check List.map2.
+  Search string bool.
+  Search string.
+  Print Ascii.Ascii.
+  Definition newline : string :=
+    String (Ascii.Ascii false true false true false false false false) EmptyString.
+  Definition modinv_dis :=
+    Eval compute in
+      (String.concat newline
+      (List.map2
+         (fun lbl i =>
+            let istr := ToString.insn_to_string (label_params:=Labels.string_label_parameters) i in
+            if String.eqb lbl ""
+            then istr
+            else String.append (String.append (String.append lbl ":") newline) istr
+         )
+         modinv_labels_and_insns)).
+  Print modinv_dis.
+  *)
 End Defs.
 
 Section Proofs.
@@ -1001,31 +1502,420 @@ Section Proofs.
   Context {mem : map.map word32 byte} {mem_ok : map.ok mem}.
   Add Ring wring32: (@word.ring_theory 32 word32 word32_ok).
   Add Ring wring256: (@word.ring_theory 256 word256 word256_ok).
-  
-  Lemma add_mem_correct :
-    forall regs wregs flags dmem cstack lstack a b pa pb Ra Rb,
-      is_word_aligned 4 pa = true ->
-      is_word_aligned 4 pb = true ->
-      word.unsigned pa + 4 < DMEM_BYTES ->
-      word.unsigned pb + 4 < DMEM_BYTES ->
-      map.get regs (gpreg x12) = Some pa ->
-      map.get regs (gpreg x13) = Some pb ->
-      (* note: the separation-logic setup does not require the operands to be disjoint *)
-      (word32_at pa a * Ra)%sep dmem ->
-      (word32_at pb b * Rb)%sep dmem ->
+
+  (* TODO: move *)
+  Lemma addi_0_r v : addi_spec v 0 = v.
+  Proof.
+    cbv [addi_spec]. rewrite word.add_0_r.
+    destruct_one_match; [ reflexivity | lia ].
+  Qed.
+  Lemma addi_0_l imm : 0 <= imm -> addi_spec (word.of_Z 0) imm = (word.of_Z imm).
+  Proof.
+    cbv [addi_spec]. intros. rewrite word.add_0_l.
+    destruct_one_match; [ reflexivity | lia ].
+  Qed.
+
+  (* TODO: move and integrate with simplify_side_conditions *)
+  Lemma pointer_iteration_bounds (p : word32) (len i : nat) :
+    word.unsigned p + 32 * Z.of_nat len < DMEM_BYTES ->
+    (0 < len)%nat ->
+    (0 < i)%nat ->
+    word.unsigned (word.add p (word.of_Z (Z.of_nat (len - i) * 32))) + 32 < DMEM_BYTES.
+  Proof.
+    intros. pose proof word.unsigned_range p.
+    assert (DMEM_BYTES < 2^32) by (vm_compute; reflexivity).
+    rewrite word.unsigned_add, word.unsigned_of_Z_nowrap by lia.
+    cbv [word.wrap]. rewrite Z.mod_small by lia.
+    destr (i <? len)%nat; [ rewrite Nat2Z.inj_sub by lia
+                          | replace (len - i)%nat with 0%nat; lia ].
+    lia.
+  Qed.
+
+  Lemma app_eq_same_length_l {A} :
+    forall (a b c d : list A),
+      length a = length c ->
+      a ++ b = c ++ d ->
+      a = c.
+  Proof.
+    induction a; intros; destruct c; cbn [List.length] in *; [ reflexivity | lia | lia | ].
+    cbn [List.app] in *.
+    lazymatch goal with H : _ :: _ = _ :: _ |- _ => inversion H; subst; clear H end.
+    erewrite IHa; [ reflexivity | lia | ].
+    eassumption.    
+  Qed.
+
+  Lemma app_eq_same_length_r {A} :
+    forall (a b c d : list A),
+      length b = length d ->
+      a ++ b = c ++ d ->
+      b = d.
+  Proof.
+    induction a; intros; destruct c; subst; cbn [List.app] in *; subst; cbn [List.length] in *;
+      rewrite ?app_length in *; [ congruence | lia | lia | ].
+    lazymatch goal with H : _ :: _ = _ :: _ |- _ => inversion H; subst; clear H end.
+    eapply IHa; eauto.
+  Qed.
+
+  Lemma skipn_last {A} d :
+    forall n (a : list A),
+      length a = S n -> List.skipn n a = [last a d].
+  Proof.
+    induction n; intros.
+    { destruct a as [| ? [| ? ?] ]; cbn [List.length] in *; [ lia | reflexivity | lia ]. }
+    { destruct a; cbn [List.length] in *; [ lia | ].
+      cbn [List.skipn]. rewrite IHn by lia.
+      cbn [last]. destruct_one_match; [ | reflexivity ].
+      cbn [List.length] in *; lia. }
+  Qed.
+
+  Lemma skipn_cons_impl {A} :
+    forall n a (l1 l2 : list A),
+      List.skipn n l1 = a :: l2 ->
+      List.skipn (S n) l1 = l2.
+  Proof. induction n; intros; destruct l1; cbn [List.skipn] in *; try congruence; eauto. Qed.
+
+  Ltac find_regs :=
+    lazymatch goal with
+      |- eventually after1 _ (otbn_busy  _ ?regs ?wregs ?flags ?dmem _ _) => regs end.
+  Ltac find_wregs :=
+    lazymatch goal with
+      |- eventually after1 _ (otbn_busy  _ ?regs ?wregs ?flags ?dmem _ _) => wregs end.
+  Ltac find_flags :=
+    lazymatch goal with
+      |- eventually after1 _ (otbn_busy  _ ?regs ?wregs ?flags ?dmem _ _) => flags end.
+  Ltac find_dmem :=
+    lazymatch goal with
+      |- eventually after1 _ (otbn_busy  _ ?regs ?wregs ?flags ?dmem _ _) => dmem end.
+
+  Lemma modinv_correct :
+    forall regs wregs flags dmem cstack lstack
+           n a m A B C D u v pa pm pA pB pC pD pu pv R,
+      (* ensure there is enough space on the loop and call stacks *)
+      (length lstack < 6)%nat ->
+      (length cstack < 8)%nat ->
+      (* ensure a is invertible mod m *)
+      Z.gcd (eval a) (eval m) = 1 ->
+      (* length of bignums is nonzero *)
+      (0 < n)%nat ->
+      (* bignum lengths are all n *)
+      length a = n ->
+      length m = n ->
+      length A = n ->
+      length B = n ->
+      length C = n ->
+      length D = n ->
+      length u = n ->
+      length v = n ->
+      (* pointers are all wide-word aligned *)
+      is_word_aligned 32 pa = true ->
+      is_word_aligned 32 pm = true ->
+      is_word_aligned 32 pA = true ->
+      is_word_aligned 32 pB = true ->
+      is_word_aligned 32 pC = true ->
+      is_word_aligned 32 pD = true ->
+      is_word_aligned 32 pu = true ->
+      is_word_aligned 32 pv = true ->
+      (* none of the buffers overflows DMEM *)
+      word.unsigned pa + 32 * Z.of_nat n < DMEM_BYTES ->
+      word.unsigned pm + 32 * Z.of_nat n < DMEM_BYTES ->
+      word.unsigned pA + 32 * Z.of_nat n < DMEM_BYTES ->
+      word.unsigned pB + 32 * Z.of_nat n < DMEM_BYTES ->
+      word.unsigned pC + 32 * Z.of_nat n < DMEM_BYTES ->
+      word.unsigned pD + 32 * Z.of_nat n < DMEM_BYTES ->
+      word.unsigned pu + 32 * Z.of_nat n < DMEM_BYTES ->
+      word.unsigned pv + 32 * Z.of_nat n < DMEM_BYTES ->
+      (* assign input values to registers *)
+      map.get regs (gpreg x11) = Some pa ->
+      map.get regs (gpreg x12) = Some pm ->
+      map.get regs (gpreg x13) = Some pA ->
+      map.get regs (gpreg x14) = Some pB ->
+      map.get regs (gpreg x15) = Some pC ->
+      map.get regs (gpreg x16) = Some pD ->
+      map.get regs (gpreg x17) = Some pu ->
+      map.get regs (gpreg x18) = Some pv ->
+      map.get regs (gpreg x20) = Some (word.of_Z 20) ->
+      map.get regs (gpreg x21) = Some (word.of_Z 21) ->
+      map.get regs (gpreg x30) = Some (word.of_Z (Z.of_nat n)) ->
+      map.get wregs (wdreg w31) = Some (word.of_Z 0) ->
+      (* inputs need to be disjoint *)
+      (bignum_at (word:=word256) pa a
+       * bignum_at (word:=word256) pm m
+       * bignum_at (word:=word256) pA A
+       * bignum_at (word:=word256) pB B
+       * bignum_at (word:=word256) pC C
+       * bignum_at (word:=word256) pD D
+       * bignum_at (word:=word256) pu u
+       * bignum_at (word:=word256) pv v
+       * R)%sep dmem ->
       returns
-        (fetch:=fetch_ctx [add_mem_fn])
-        "add_mem"%string regs wregs flags dmem cstack lstack
+        (fetch:=fetch_ctx [modinv_fn])
+        "modinv"%string regs wregs flags dmem cstack lstack
         (fun regs' wregs' flags' dmem' =>
-           (word32_at pa (word.add a b) * Ra)%sep dmem'
+           (exists A B C D u v,
+               (bignum_at (word:=word256) pa a
+                * bignum_at (word:=word256) pm m
+                * bignum_at (word:=word256) pA A
+                * bignum_at (word:=word256) pB B
+                * bignum_at (word:=word256) pC C
+                * bignum_at (word:=word256) pD D
+                * bignum_at (word:=word256) pu u
+                * bignum_at (word:=word256) pv v
+                * R)%sep dmem'
+               /\ (eval A * eval a) mod (eval m) = 1)
            /\ clobbers [] flags flags'
            /\ clobbers [] wregs wregs'
            /\ clobbers [gpreg x2; gpreg x3; gpreg x5] regs regs').
   Proof.
-    cbv [add_mem_fn returns]. intros; subst.
+    cbv [modinv_fn returns]. intros. set (nlimbs:=n).
+
+    (* helpful global assertions *)
+    assert (DMEM_BYTES < 2^32) by (vm_compute; reflexivity).
+    assert (Z.of_nat nlimbs < DMEM_BYTES)
+      by (subst nlimbs; pose proof word.unsigned_range pa; lia).
+    assert (Z.of_nat nlimbs * 32 < 2^32)
+      by (subst nlimbs; pose proof word.unsigned_range pa; lia).
 
     repeat straightline_step.
 
+    (* Loop to zeroize A, B, C, D for i = n-1..0 *)
+    let regs := find_regs in
+    let wregs := find_wregs in
+    let flags := find_flags in
+    let dmem := find_dmem in
+    let loop_end_pc := find_loop_end in
+    eapply loop_invariant
+      with
+      (iters:=nlimbs)
+      (end_pc:=loop_end_pc)
+      (invariant :=
+         fun i regs' wregs' flags' dmem' =>
+           map.get regs' (gpreg x2) = Some (addi_spec (word.of_Z 0) 31)
+           /\ map.get regs' (gpreg x3) = Some (word.add pA
+                                              (word.of_Z (Z.of_nat (nlimbs - i)*32)))
+           /\ map.get regs' (gpreg x4) = Some (word.add pB
+                                              (word.of_Z (Z.of_nat (nlimbs - i)*32)))
+           /\ map.get regs' (gpreg x5) = Some (word.add pC
+                                              (word.of_Z (Z.of_nat (nlimbs - i)*32)))
+           /\ map.get regs' (gpreg x6) = Some (word.add pD
+                                              (word.of_Z (Z.of_nat (nlimbs - i)*32)))
+           /\ map.get wregs' (wdreg w31) = Some (word.of_Z 0)
+           /\ (bignum_at pa a
+                 ⋆ bignum_at pm m
+                 ⋆ bignum_at pA (repeat (word.of_Z 0) (nlimbs - i) ++ List.skipn (nlimbs - i) A)
+                 ⋆ bignum_at pB (repeat (word.of_Z 0) (nlimbs - i) ++ List.skipn (nlimbs - i) B)
+                 ⋆ bignum_at pC (repeat (word.of_Z 0) (nlimbs - i) ++ List.skipn (nlimbs - i) C)
+                 ⋆ bignum_at pD (repeat (word.of_Z 0) (nlimbs - i) ++ List.skipn (nlimbs - i) D)
+                 ⋆ bignum_at pu u
+                 ⋆ bignum_at pv v * R)%sep dmem'
+           /\ clobbers [] flags flags'
+           /\ clobbers [] wregs wregs'
+           /\ clobbers [gpreg x3; gpreg x4; gpreg x5; gpreg x6] regs regs').
+    { reflexivity. }
+    { reflexivity. }
+    { simplify_side_condition. reflexivity. }
+    { rewrite word.unsigned_of_Z_nowrap by lia. reflexivity. }
+    { lia. }
+    { lia. }
+    { (* prove invariant holds at start *)
+      ssplit; simplify_side_condition; zsimplify; try reflexivity; rewrite ?Nat.sub_diag;
+        lazymatch goal with
+        | |- Some ?v = Some (word.add ?p _) =>
+            subst v; rewrite Z.mul_0_l, word.add_0_r, addi_0_r; reflexivity
+        | |- clobbers _ _ _ => solve_clobbers
+        | |- sep _ _ _ => assumption
+        end. }
+    { (* invariant step; proceed through loop and prove invariant still holds *)
+      intro i; intros.
+      repeat lazymatch goal with
+             | H : _ /\ _ |- _ => destruct H
+             | H : exists _, _ |- _ => destruct H
+             end.
+
+      (* pose bounds for all the pointers at this point in the iteration *)
+      pose proof pointer_iteration_bounds pA nlimbs (S i) ltac:(assumption) ltac:(lia) ltac:(lia).
+      pose proof pointer_iteration_bounds pB nlimbs (S i) ltac:(assumption) ltac:(lia) ltac:(lia).
+      pose proof pointer_iteration_bounds pC nlimbs (S i) ltac:(assumption) ltac:(lia) ltac:(lia).
+      pose proof pointer_iteration_bounds pD nlimbs (S i) ltac:(assumption) ltac:(lia) ltac:(lia).
+      
+      (* rewrite the seplogic statement to expose the words we're going to store *)
+      lazymatch goal with
+      | H : sep (sep _ (bignum_at _ _)) _ ?m |- context[?m] =>
+          seprewrite_in (split_bignum_expose_nth (nlimbs - S i) pA) H;
+          [ rewrite app_length, repeat_length, skipn_length; lia .. | ];
+          seprewrite_in (split_bignum_expose_nth (nlimbs - S i) pB) H;
+          [ rewrite app_length, repeat_length, skipn_length; lia .. | ];
+          seprewrite_in (split_bignum_expose_nth (nlimbs - S i) pC) H;
+          [ rewrite app_length, repeat_length, skipn_length; lia .. | ];
+          seprewrite_in (split_bignum_expose_nth (nlimbs - S i) pD) H;
+          [ rewrite app_length, repeat_length, skipn_length; lia .. | ]
+      end.
+      extract_ex1_and_emp_in_hyps.
+
+      repeat straightline_step.
+
+      eapply eventually_loop_end; [ reflexivity .. | ].
+      simplify_side_condition. track_registers_update.
+ 
+      (* clear unused seplogic clauses from context *)
+      repeat match goal with H : sep _ _ ?m |- _ => clear dependent m end.
+
+      destruct_one_match.
+      { (* case: i = 0, loop ends *)
+        intros; subst. eapply eventually_done.
+        left. do 4 eexists; ssplit; [ .. | reflexivity ]; mapsimpl;
+              lazymatch goal with
+              | |- Some ?v = Some (word.add _ _) =>
+                  subst v; rewrite <-word.add_assoc; do 2 f_equal; apply word.unsigned_inj;
+                  rewrite word.unsigned_add, !word.unsigned_of_Z_nowrap by lia;
+                  cbv [word.wrap]; rewrite Z.mod_small by lia; lia
+              | _ => idtac
+              end; [ ].
+        rewrite Nat.sub_0_r.
+        rewrite !skipn_all2, !app_nil_r by lia.
+
+        (* assert a few properties to disassemble and reassemble lists *)
+        assert (repeat (word.of_Z (word:=word256) 0) nlimbs
+                = repeat (word.of_Z 0) (nlimbs - 1) ++ [word.of_Z 0] ++ []) as split_repeat.
+        { rewrite app_nil_r.
+          change [word.of_Z (word:=word256) 0] with (repeat (word.of_Z (word:=word256) 0) 1).
+          rewrite <-repeat_app. f_equal; lia. }
+
+        
+        repeat lazymatch goal with
+               | |- context [bignum_at ?p (repeat (word.of_Z 0) nlimbs)] =>
+                   seprewrite (split_bignum_expose_nth (nlimbs - 1) p);
+                   [ rewrite repeat_length; lia .. | ];
+                   extract_ex1_and_emp_in_goal;
+                   ssplit; [ | apply repeat_length | apply split_repeat ]
+               end.
+
+        (* reconstruct contents of lists *)
+        repeat lazymatch goal with
+               | H : repeat _ _ ++ List.skipn _ _ = ?a ++ [_] ++ _ |- _ =>
+                   let H' := fresh in
+                   pose proof H as H';
+                   apply app_eq_same_length_l in H; [ subst | rewrite repeat_length; lia ];
+                   apply app_inv_head in H'; cbn [List.app] in H';
+                   rewrite skipn_last with (d:=word.of_Z 0) in H' by lia;
+                   inversion H'; subst; clear H'
+               end.
+
+        ecancel_assumption. }
+      { (* case: 0 < i, loop continues *)
+        intros; subst. eapply eventually_done.
+        left. do 4 eexists; ssplit; [ .. | reflexivity ]; mapsimpl;
+              lazymatch goal with
+              | |- Some ?v = Some (word.add _ _) =>
+                  subst v; rewrite <-word.add_assoc; do 2 f_equal; apply word.unsigned_inj;
+                  rewrite word.unsigned_add, !word.unsigned_of_Z_nowrap by lia;
+                  cbv [word.wrap]; rewrite Z.mod_small by lia; lia
+              | _ => idtac
+              end; [ ].
+
+        repeat lazymatch goal with
+               | |- context [bignum_at ?p (repeat _ _ ++ _)] =>
+                   seprewrite (split_bignum_expose_nth (nlimbs - S (S i)) p);
+                   [ rewrite app_length, repeat_length, skipn_length; lia .. | ];
+                   extract_ex1_and_emp_in_goal;
+                   ssplit; [
+                   | apply repeat_length
+                   | replace (nlimbs - S i)%nat with (S (nlimbs - S (S i)))%nat by lia;
+                     cbn [repeat]; rewrite repeat_cons, app_assoc; reflexivity ]
+               end.
+        
+
+        (* reconstruct contents of lists *)
+        repeat lazymatch goal with
+               | H : repeat _ _ ++ List.skipn _ _ = ?a ++ [_] ++ _ |- _ =>
+                   let H' := fresh in
+                   pose proof H as H';
+                   apply app_eq_same_length_l in H; [ subst | rewrite repeat_length; lia ];
+                   apply app_inv_head in H'; cbn [List.app] in H';
+                   rewrite (skipn_cons_impl _ _ _ _ H')
+               end.
+
+        ecancel_assumption. } }
+
+    (* invariant implies postcondition (i.e. post-loop code) *)    
+    rewrite Nat.sub_0_r, !List.skipn_all2, app_nil_r by lia.
+    intros.
+    repeat lazymatch goal with
+           | H : exists _, _ |- _ => destruct H
+           | H : _ /\ _ |- _ => destruct H
+           | H : Some _ = Some _ |- _ => inversion H; clear H; subst
+           | _ => progress subst
+           end.
+    simplify_side_condition.
+
+    track_registers_combine.
+
+    (* We can now clear references to the initial values of the temp buffers. *)
+    clear dependent A.
+    clear dependent B.
+    clear dependent C.
+    clear dependent D.
+
+    repeat straightline_step.
+
+    (* next instruction should be bn.sid for A[0] = 1 *)
+    (* we're storing to only one index of the bignum; temporarily decompose *)
+    lazymatch goal with
+    | H : sep (sep _ (bignum_at _ _)) _ ?m |- context[?m] =>
+        seprewrite_in (split_bignum_expose_nth 0 pA) H; [ rewrite repeat_length; lia .. | ];
+        rewrite word.add_0_r in H
+    end.
+    extract_ex1_and_emp_in_hyps.
+
+    straightline_step.
+    straightline_step.
+
+    Search eval.
+    (* TODO: need to recompose the lists and ideally have "lists such that eval = 1" *)
+
+    (* Recompose the list *)
+    lazymatch goal with
+    | H : sep (word_at ?p ?x)
+            (sep (bignum_at ?p ?l1) (sep (bignum_at (word.add ?p ?off) ?l2) ?R)) ?m,
+        H1 : length ?l1 = 0%nat,
+          H2 : List.repeat ?z ?n = ?l1 ++ [_] ++ ?l2
+      |- _ =>
+        destruct l1; [ | discriminate H1 ];
+        assert (S (length l2) = n);
+        [ rewrite <-(repeat_length z), H2; reflexivity | ];
+        assert (sep (bignum_at p (x :: l2)) R m)
+          by (seprewrite (split_bignum_nth 0%nat); [ cbn [length]; lia .. | ];
+              cbn [List.firstn List.skipn nth]; rewrite Z.mul_0_l, word.add_0_r;
+              ecancel_assumption);
+        clear H
+    end.
+
+    (* make assert exists above maybe? *)
+      1-2:cbn [length]; try lia.
+      1:lia.
+      ecancel_
+    Print bignum_at.
+    Search bignum_at.
+    lazymatch goal with
+    | H : length ?x = 0%nat |- _ => destruct x; [ | discriminate H ]
+    end.
+    seprewrite_in bignum_at_nil H3.
+    extract_ex1_and_emp_in_hyps.
+
+    (* next instruction should be bn.sid for D[0] = 1 *)
+    (* we're storing to only one index of the bignum; temporarily decompose *)
+    lazymatch goal with
+    | H : sep (sep _ (bignum_at _ _)) _ ?m |- context[?m] =>
+        seprewrite_in (split_bignum_expose_nth 0 pD) H; [ rewrite repeat_length; lia .. | ];
+        rewrite word.add_0_r in H
+    end.
+    extract_ex1_and_emp_in_hyps.
+
+    straightline_step.
+
+    repeat straightline_step.
+
+    print_next_insn.
+ 
     eapply eventually_ret; [ reflexivity | eassumption | ].
     ssplit; try reflexivity; [ | solve_clobbers .. ].
     ecancel_assumption.

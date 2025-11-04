@@ -185,6 +185,7 @@ Module Notations.
 
 
   (* basic 32-bit straightline instructions (not load/store) *)
+  Notation "'li' d , imm" := (Addi d x0 imm) (at level 40) : otbn_scope.  
   Notation "'addi' d , a , imm" := (Addi d a imm) (at level 40) : otbn_scope.  
   Notation "'lui' a , imm" := (Lui a imm) (at level 40) : otbn_scope.
   Notation "'add' d , a , b" := (Add d a b) (at level 40) : otbn_scope.

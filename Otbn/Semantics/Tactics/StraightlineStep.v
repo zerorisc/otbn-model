@@ -63,7 +63,6 @@ Ltac solve_word_at :=
   | _ => use_sep_assumption; ecancel
   end.
 
-Search (?x <=? ?x)%Z.
 Ltac simplify_side_condition_step :=
   match goal with
   | |- exists _, _ => eexists
@@ -106,7 +105,8 @@ Ltac simplify_side_condition_step :=
       destr (x <? DMEM_BYTES); [ | lia ]
   | |- assert_or_error _ (is_valid_wdr_index ?i) _ _ =>
       replace (is_valid_wdr_index i) with true
-      by (cbv [is_valid_wdr_index]; subst_lets; rewrite ?li_spec by lia; reflexivity)
+      by (cbv [is_valid_wdr_index]; subst_lets;
+          rewrite ?li_spec, ?word.unsigned_of_Z_nowrap by lia; reflexivity)
   | |- context [(_ + 0)%nat] => rewrite Nat.add_0_r
   | |- context [fetch_fn (?s, _, _) (?s, _)] => rewrite fetch_fn_name by auto
   | |- match fetch_fn ?fn ?pc with _ => _ end = Some _ => reflexivity
@@ -126,19 +126,21 @@ Ltac simplify_side_condition_step :=
   | |- apply_shift _ (- _) _ => eapply apply_shiftr; [ lia | cbn; congruence | ]
   | |- apply_shift _ _ _ => eapply apply_shiftl; [ lia | cbn; congruence | ]
   | |- @store_word _ _ _ 32 _ _ _ _ _ =>
-      eapply store_word32_step; [ solve_is_word_aligned | lia | solve_word_at | ]
+      eapply store_word32_step; [ solve_is_word_aligned | lia | solve_word_at | intros ]
   | |- @load_word _ _ _ _ 32 _ _ _ _ =>
-      eapply load_word32_step; [ solve_is_word_aligned | lia | solve_word_at | ]
+      eapply load_word32_step; [ solve_is_word_aligned | lia | solve_word_at | intros ]
   | |- @store_word _ _ _ 256 _ _ _ _ _ =>
-      eapply store_word256_step; [ solve_is_word_aligned | lia | solve_word_at | ]
+      eapply store_word256_step; [ solve_is_word_aligned | lia | solve_word_at | intros ]
   | |- @load_word _ _ _ _ 256 _ _ _ _ =>
-      eapply load_word256_step; [ solve_is_word_aligned | lia | solve_word_at | ]
+      eapply load_word256_step; [ solve_is_word_aligned | lia | solve_word_at | intros ]
   | |- read_wdr_indirect ?v _ _ =>
       eapply read_wdr_indirect_step; eexists; split;
       [ subst_lets; rewrite ?li_spec by lia; cbn [lookup_wdr]; reflexivity | ]
   | |- write_wdr_indirect ?v _ _ _ =>
       eapply write_wdr_indirect_step; eexists; split; 
       [ subst_lets; rewrite ?li_spec by lia; cbn [lookup_wdr]; reflexivity | ]
+  | |- context [lookup_wdr (word.unsigned (word.of_Z _))] =>
+      rewrite word.unsigned_of_Z_nowrap by lia
   | |- (_ < _) => lia
   | |- (_ <= _) => lia                                   
   | |- (_ < _)%nat => lia

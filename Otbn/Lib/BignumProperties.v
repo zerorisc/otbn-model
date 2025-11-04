@@ -101,6 +101,15 @@ Section Specific.
     {word256 : word.word 256} {word256_ok : word.ok word256}
     {mem : map.map word32 byte} {mem_ok : map.ok mem}.
 
+  Lemma bignum_at_nil ptr :
+    Lift1Prop.iff1 (bignum_at (word:=word256) (mem:=mem) ptr []) (emp True).
+  Proof.
+    intros; cbv [bignum_at]. cbn [length].
+    rewrite eval_nil, Nat.mul_0_r. cbv [le_split].
+    rewrite map.of_list_word_nil. cbv [emp].
+    intro. split; intros; intuition eauto.
+  Qed.
+
   Lemma split_bignum_nth n ptr (v : list word256) :
     (n < length v)%nat ->
     (32*Z.of_nat (length v) < 2^32) ->
