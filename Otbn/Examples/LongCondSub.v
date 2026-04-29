@@ -1493,6 +1493,16 @@ Section Defs.
   *)
 End Defs.
 
+(* TODO: move *)
+Lemma eval_zeroes {width} {word : word.word width} {word_ok : word.ok word} n
+  : eval (word:=word) (repeat (word.of_Z 0) n) = 0.
+Proof.
+  induction n; [ reflexivity | ].
+  cbn [repeat]. rewrite eval_cons, IHn.
+  rewrite word.unsigned_of_Z_0.
+  lia.
+Qed.
+
 Section Proofs.
   Context {word32 : word.word 32} {word32_ok : word.ok word32}.
   Context {word256 : word.word 256} {word256_ok : word.ok word256}.
@@ -1666,7 +1676,7 @@ Section Proofs.
            /\ clobbers [] wregs wregs'
            /\ clobbers [gpreg x2; gpreg x3; gpreg x5] regs regs').
   Proof.
-    cbv [modinv_fn returns]. intros. set (nlimbs:=n).
+    cbv [modinv_fn modinv_labels_and_insns returns]. intros. set (nlimbs:=n).
 
     (* helpful global assertions *)
     assert (DMEM_BYTES < 2^32) by (vm_compute; reflexivity).
@@ -1867,10 +1877,15 @@ Section Proofs.
     extract_ex1_and_emp_in_hyps.
 
     straightline_step.
+    (* bn.sid introduces a new seplogic condition we don't need, clear it *)
+    multimatch goal with
+    | H1 : sep _ _ ?m1, H2: sep _ _ ?m2 |- _ =>
+        lazymatch goal with
+        | |- context [m1] => clear H2
+        | |- context [m2] => clear H1
+        end
+    end.
     straightline_step.
-
-    Search eval.
-    (* TODO: need to recompose the lists and ideally have "lists such that eval = 1" *)
 
     (* Recompose the list *)
     lazymatch goal with
@@ -1879,16 +1894,30 @@ Section Proofs.
         H1 : length ?l1 = 0%nat,
           H2 : List.repeat ?z ?n = ?l1 ++ [_] ++ ?l2
       |- _ =>
-        destruct l1; [ | discriminate H1 ];
-        assert (S (length l2) = n);
-        [ rewrite <-(repeat_length z), H2; reflexivity | ];
-        assert (sep (bignum_at p (x :: l2)) R m)
-          by (seprewrite (split_bignum_nth 0%nat); [ cbn [length]; lia .. | ];
-              cbn [List.firstn List.skipn nth]; rewrite Z.mul_0_l, word.add_0_r;
-              ecancel_assumption);
-        clear H
+        destruct l1; [ | discriminate H1 ]; clear H1;
+        let H2' := fresh in
+        apply repeat_eq_cons in H2; destruct H2 as [H2 H2'];
+        assert (S (length l2) = n) by (subst; rewrite repeat_length; lia);
+        let H' := fresh in
+        assert (exists l : list word256,
+              eval l = 1
+              /\ sep (bignum_at p l) R m) as H';
+        [ exists (x :: l2); ssplit | clear H; destruct H' as [? [? ?]] ]
     end.
+    { (* eval = 1 *)
+      subst. rewrite eval_cons, eval_zeroes.
+      subst_lets. rewrite word.unsigned_add, word.unsigned_of_Z_0, word.unsigned_of_Z_1.
+      cbv [word.wrap]. rewrite Z.mod_small; lia. }
+    { (* seplogic condition *)
+      seprewrite (split_bignum_nth 0%nat); [ cbn [length]; lia .. | ].
+      cbn [List.firstn List.skipn nth]; rewrite Z.mul_0_l, word.add_0_r.
+      ecancel_assumption. }
 
+    print_next_insn.
+
+
+
+    
     (* make assert exists above maybe? *)
       1-2:cbn [length]; try lia.
       1:lia.

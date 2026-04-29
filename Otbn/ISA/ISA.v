@@ -181,6 +181,7 @@ Module Notations.
   (* These wrapper notations let us cast everything to insn to insert coercions. *)
   Notation "[[ x ; .. ; y ]]" := (cons (x : insn) .. (cons (y : insn) nil) .. )
                                    (at level 40) : otbn_scope.
+  Infix "+++" := List.app (at level 41, right associativity) : otbn_scope.
   Notation "l -: i" := (l : String.string, i : insn) (at level 40) : otbn_scope.
 
 

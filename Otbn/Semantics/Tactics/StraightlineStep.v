@@ -113,6 +113,10 @@ Ltac simplify_side_condition_step :=
   | |- context [fetch_fn _ _] =>
       erewrite fetch_fn_sym by
       (cbn [fst snd]; first [ congruence | mapsimpl ])
+  | |- context [match (List.app (List.app ?x ?y) ?z) with _ => _ end] =>
+      rewrite <-(List.app_assoc x y z)
+  | |- context [match (List.app (List.cons ?x ?y) ?z) with _ => _ end] =>
+      rewrite <-(List.app_comm_cons y z x)
   | H : sep (ptsto ?addr _) _ ?m |- map.get ?m ?addr = Some _ =>
       eapply get_sep; solve [apply H]
   | |- map.get _ _ = Some _ => mapsimpl
